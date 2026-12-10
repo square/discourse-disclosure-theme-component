@@ -55,7 +55,9 @@ jobs:
 
       - name: Install JS dependencies
         if: steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE
-        run: ${{ steps.js-pkg-manager.outputs.manager }} install --frozen-lockfile
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: $JS_PKG_MANAGER install --frozen-lockfile
 
       - name: Bundle install
         run: bundle install
@@ -70,56 +72,66 @@ jobs:
 
       - name: ESLint
         if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
         run: |
           if grep -q 'lint:js' package.json; then
-            ${{ steps.js-pkg-manager.outputs.manager }} lint:js --max-warnings 0
+            "$JS_PKG_MANAGER" lint:js --max-warnings 0
           elif test -f eslint.config.mjs; then
             # modern flat config. No --ext needed
-            ${{ steps.js-pkg-manager.outputs.manager }} eslint --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
+            "$JS_PKG_MANAGER" eslint --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
           else
-            ${{ steps.js-pkg-manager.outputs.manager }} eslint --ext .js,.gjs,.ts,.gts --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
+            "$JS_PKG_MANAGER" eslint --ext .js,.gjs,.ts,.gts --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
           fi
 
       - name: Stylelint
         if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
         run: |
           if grep -q 'lint:css' package.json; then
-            ${{ steps.js-pkg-manager.outputs.manager }} lint:css
+            "$JS_PKG_MANAGER" lint:css
           elif test -f stylelint.config.mjs; then
             pnpm stylelint --allow-empty-input "{javascripts,desktop,mobile,common,scss}/**/*.scss"
           fi
 
       - name: Prettier
         if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
         run: |
-          ${{ steps.js-pkg-manager.outputs.manager }} prettier --version
+          "$JS_PKG_MANAGER" prettier --version
 
           if grep -q 'lint:prettier' package.json; then
-            ${{ steps.js-pkg-manager.outputs.manager }} lint:prettier
+            "$JS_PKG_MANAGER" lint:prettier
           else
             files=$(find javascripts desktop mobile common scss -type f \( -name "*.scss" -or -name "*.js" -or -name "*.gjs" -or -name "*.ts" -or -name "*.gts" -or -name "*.hbs" \) 2> /dev/null) || true
             if [ -n "$files" ]; then
-              ${{ steps.js-pkg-manager.outputs.manager }} prettier --check $files
+              "$JS_PKG_MANAGER" prettier --check $files
             fi
             if [ 0 -lt "$(find test -type f \( -name '*.js' -or -name '*.gjs' -or -name '*.ts' -or -name '*.gts' \) 2> /dev/null | wc -l)" ]; then
-              ${{ steps.js-pkg-manager.outputs.manager }} prettier --check "test/**/*.{js,gjs,ts,gts}"
+              "$JS_PKG_MANAGER" prettier --check "test/**/*.{js,gjs,ts,gts}"
             fi
           fi
 
       - name: Ember template lint
         if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE && hashFiles('.template-lintrc.cjs') != '' }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
         run: |
           if grep -q 'lint:hbs' package.json; then
-            ${{ steps.js-pkg-manager.outputs.manager }} lint:hbs
+            "$JS_PKG_MANAGER" lint:hbs
           else
-            ${{ steps.js-pkg-manager.outputs.manager }} ember-template-lint --no-error-on-unmatched-pattern javascripts
+            "$JS_PKG_MANAGER" ember-template-lint --no-error-on-unmatched-pattern javascripts
           fi
 
       - name: Types
         if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
         run: |
           if test -f tsconfig.json; then
-            ${{ steps.js-pkg-manager.outputs.manager }} lint:types
+            "$JS_PKG_MANAGER" lint:types
           fi
 
       - name: Rubocop
