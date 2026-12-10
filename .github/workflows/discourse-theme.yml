@@ -1,3 +1,8 @@
+# Vendored from discourse/.github/.github/workflows/discourse-theme.yml@v1
+# (08c8935f9f39) because the org requires SHA-pinned actions and the inner
+# steps of a remote reusable workflow can't be locked from this repo
+# (github/gh-actions-lock#179). Inputs are inlined at the defaults the old
+# `uses:` call got. To pick up upstream changes, re-copy and run `gh actions-lock`.
 name: Discourse Theme
 
 on:
@@ -6,6 +11,437 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: discourse-theme-${{ format('{0}-{1}-{2}', github.ref_name, github.job, 'latest') }}
+  cancel-in-progress: true
+
+env:
+  JS_PKG_MANAGER_NULL_VALUE: "none"
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  ci:
-    uses: discourse/.github/.github/workflows/discourse-theme.yml@v1
+  linting:
+    runs-on: ubuntu-latest
+    container: ${{ 'discourse/discourse_test:slim' }}
+
+    steps:
+      - name: Set working directory owner
+        run: chown root:root .
+
+      - uses: actions/checkout@v6.1.0
+        with:
+          repository: ${{ github.repository }}
+          fetch-depth: 1
+
+      - name: Determine JS package manager
+        id: js-pkg-manager
+        run: |
+          if [ -f yarn.lock ]; then
+            echo "Using Yarn"
+            echo "manager=yarn" >> $GITHUB_OUTPUT
+          elif [ -f pnpm-lock.yaml ]; then
+            echo "Using pnpm"
+            echo "manager=pnpm" >> $GITHUB_OUTPUT
+          else
+            echo "No JS package manager detected"
+            echo "manager=${{ env.JS_PKG_MANAGER_NULL_VALUE }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Install JS dependencies
+        if: steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: $JS_PKG_MANAGER install --frozen-lockfile
+
+      - name: Bundle install
+        run: bundle install
+
+      - name: Check for .es6 files
+        if: ${{ !cancelled() }}
+        run: |
+          if find . -type f -name '*.js.es6' | grep -q "."; then
+            echo ".js.es6 files are no longer supported by this workflow. Rename them to '.js'"
+            exit 1
+          fi
+
+      - name: ESLint
+        if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: |
+          if grep -q 'lint:js' package.json; then
+            "$JS_PKG_MANAGER" lint:js --max-warnings 0
+          elif test -f eslint.config.mjs; then
+            # modern flat config. No --ext needed
+            "$JS_PKG_MANAGER" eslint --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
+          else
+            "$JS_PKG_MANAGER" eslint --ext .js,.gjs,.ts,.gts --no-error-on-unmatched-pattern --max-warnings 0 {test,javascripts}
+          fi
+
+      - name: Stylelint
+        if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: |
+          if grep -q 'lint:css' package.json; then
+            "$JS_PKG_MANAGER" lint:css
+          elif test -f stylelint.config.mjs; then
+            pnpm stylelint --allow-empty-input "{javascripts,desktop,mobile,common,scss}/**/*.scss"
+          fi
+
+      - name: Prettier
+        if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: |
+          "$JS_PKG_MANAGER" prettier --version
+
+          if grep -q 'lint:prettier' package.json; then
+            "$JS_PKG_MANAGER" lint:prettier
+          else
+            files=$(find javascripts desktop mobile common scss -type f \( -name "*.scss" -or -name "*.js" -or -name "*.gjs" -or -name "*.ts" -or -name "*.gts" -or -name "*.hbs" \) 2> /dev/null) || true
+            if [ -n "$files" ]; then
+              "$JS_PKG_MANAGER" prettier --check $files
+            fi
+            if [ 0 -lt "$(find test -type f \( -name '*.js' -or -name '*.gjs' -or -name '*.ts' -or -name '*.gts' \) 2> /dev/null | wc -l)" ]; then
+              "$JS_PKG_MANAGER" prettier --check "test/**/*.{js,gjs,ts,gts}"
+            fi
+          fi
+
+      - name: Ember template lint
+        if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE && hashFiles('.template-lintrc.cjs') != '' }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: |
+          if grep -q 'lint:hbs' package.json; then
+            "$JS_PKG_MANAGER" lint:hbs
+          else
+            "$JS_PKG_MANAGER" ember-template-lint --no-error-on-unmatched-pattern javascripts
+          fi
+
+      - name: Types
+        if: ${{ !cancelled() && steps.js-pkg-manager.outputs.manager != env.JS_PKG_MANAGER_NULL_VALUE }}
+        env:
+          JS_PKG_MANAGER: ${{ steps.js-pkg-manager.outputs.manager }}
+        run: |
+          if test -f tsconfig.json; then
+            "$JS_PKG_MANAGER" lint:types
+          fi
+
+      - name: Rubocop
+        if: ${{ !cancelled() }}
+        run: |
+          if test -f .rubocop.yml; then
+            bundle exec rubocop .
+          else
+            echo "RuboCop config not detected for this repository. Skipping."
+          fi
+
+      - name: Syntax Tree
+        if: ${{ !cancelled() }}
+        run: |
+          if test -f .streerc; then
+            bundle exec stree check Gemfile $(git ls-files '*.rb') $(git ls-files '*.rake') $(git ls-files '*.thor')
+          else
+            echo "Stree config not detected for this repository. Skipping."
+          fi
+
+  check_for_tests:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.check_tests.outputs.matrix }}
+      has_tests: ${{ steps.check_tests.outputs.has_tests }}
+      has_compatibility_file: ${{ steps.check_tests.outputs.has_compatibility_file }}
+      has_locale_files: ${{ steps.check_tests.outputs.has_locale_files }}
+      has_non_system_specs: ${{ steps.check_tests.outputs.has_non_system_specs }}
+
+    steps:
+      - name: Install component
+        uses: actions/checkout@v6.1.0
+        with:
+          repository: ${{ github.repository }}
+          path: tmp/component
+          fetch-depth: 1
+
+      - name: Check For Test Types
+        id: check_tests
+        shell: ruby {0}
+        working-directory: tmp/component
+        run: |
+          require 'json'
+
+          has_system_specs = Dir.glob("spec/system/**/*.rb").any?
+          has_non_system_specs = Dir.glob("spec/**/*.rb").reject { _1.start_with?("spec/system") }.any?
+          has_compatibility_file = File.exist?(".discourse-compatibility")
+          has_locale_files = File.exist?("locales/en.yml")
+
+          matrix = []
+
+          matrix << 'frontend' if Dir.glob("test/**/*.{js,gjs,ts,gts}").any?
+          matrix << 'backend' if has_non_system_specs || has_compatibility_file || has_locale_files
+          matrix << 'system' if has_system_specs
+
+          puts "Running jobs: #{matrix.inspect}"
+
+          File.write(ENV["GITHUB_OUTPUT"], "matrix=#{matrix.to_json}\n", mode: 'a+')
+          File.write(ENV["GITHUB_OUTPUT"], "has_compatibility_file=true\n", mode: 'a+') if has_compatibility_file
+          File.write(ENV["GITHUB_OUTPUT"], "has_non_system_specs=true\n", mode: 'a+') if has_non_system_specs
+          File.write(ENV["GITHUB_OUTPUT"], "has_locale_files=true\n", mode: 'a+') if has_locale_files
+
+          if matrix.any?
+            File.write(ENV["GITHUB_OUTPUT"], "has_tests=true\n", mode: 'a+')
+          end
+
+  test:
+    name: ${{ matrix.build_type || '' }}_tests
+    needs: check_for_tests
+    if: ${{ needs.check_for_tests.outputs.has_tests }}
+    runs-on: ubuntu-latest
+    container: ${{ 'discourse/discourse_test:slim-browsers' }}
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        build_type: ${{ fromJSON(needs.check_for_tests.outputs.matrix) }}
+
+    env:
+      RUBY_GLOBAL_METHOD_CACHE_SIZE: 131072
+      PGUSER: discourse
+      PGPASSWORD: discourse
+      RAILS_ENV: test
+      DISCOURSE_DEV_DB: discourse_test
+      CHEAP_SOURCE_MAPS: "1"
+      USES_PARALLEL_DATABASES: ${{ matrix.build_type == 'backend' || matrix.build_type == 'system' }}
+      PARALLEL_TEST_PROCESSORS: 1
+
+    steps:
+      - name: Set working directory owner
+        run: chown root:root .
+
+      - name: "Determine core target"
+        id: core-target
+        shell: ruby {0}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CORE_REF: latest
+        run: |
+          core_ref =
+            if (version = ENV["BASE_REF"][%r{\Ad-compat/(\d{4}\.\d+)\z}, 1])
+              "release/#{version}"
+            else
+              ENV["CORE_REF"]
+            end
+
+          puts "Using core ref '#{core_ref}'"
+
+          File.write(ENV["GITHUB_OUTPUT"], "core_ref=#{core_ref}\n", mode: "a+")
+
+      - uses: actions/checkout@v6.1.0
+        with:
+          repository: discourse/discourse
+          fetch-depth: 1
+          ref: ${{ steps.core-target.outputs.core_ref }}
+
+      - name: Install component
+        uses: actions/checkout@v6.1.0
+        with:
+          repository: ${{ github.repository }}
+          path: tmp/component
+          fetch-depth: 1
+
+      - name: Setup Git
+        run: |
+          git config --global user.email "ci@ci.invalid"
+          git config --global user.name "Discourse CI"
+
+      - name: Start redis
+        run: |
+          redis-server /etc/redis/redis.conf &
+
+      - name: Start Postgres
+        run: |
+          chown -R postgres /var/run/postgresql
+          sudo -E -u postgres script/start_test_db.rb
+          sudo -u postgres psql -c "CREATE ROLE $PGUSER LOGIN SUPERUSER PASSWORD '$PGPASSWORD';"
+
+      - name: Container envs
+        id: container-envs
+        run: |
+          echo "ruby_version=$RUBY_VERSION" >> $GITHUB_OUTPUT
+          echo "debian_release=$DEBIAN_RELEASE" >> $GITHUB_OUTPUT
+          echo "gemfile_lock_hash=${{ hashFiles('**/Gemfile.lock') }}" >> $GITHUB_OUTPUT
+
+      - name: Bundler cache
+        uses: actions/cache@v5.1.0
+        with:
+          path: vendor/bundle
+          key: ${{ runner.os }}-${{ steps.container-envs.outputs.ruby_version }}-${{ steps.container-envs.outputs.debian_release }}-gem-${{ steps.container-envs.outputs.gemfile_lock_hash }}
+          restore-keys: |
+            ${{ runner.os }}-${{ steps.container-envs.outputs.ruby_version }}-${{ steps.container-envs.outputs.debian_release }}-gem-
+
+      - name: Setup gems
+        run: |
+          bundle config --local path vendor/bundle
+          bundle config --local deployment true
+          bundle config --local without development
+          bundle install --jobs 4
+          bundle clean
+
+      - name: Clone additional plugins
+        uses: discourse/.github/actions/clone-additional-plugins@v1
+        with:
+          ssh_private_key: ''
+          about_json_path: tmp/component/about.json
+
+      - name: Lint English locale
+        if: matrix.build_type == 'backend' && needs.check_for_tests.outputs.has_locale_files
+        run: bundle exec ruby script/i18n_lint.rb "tmp/component/locales/en.yml"
+
+      - name: Get yarn cache directory
+        id: yarn-cache-dir
+        run: if [ -f yarn.lock ]; then echo "dir=$(yarn cache dir)" >> $GITHUB_OUTPUT; fi
+
+      - name: Yarn cache
+        uses: actions/cache@v5.1.0
+        id: yarn-cache
+        if: ${{ steps.yarn-cache-dir.outputs.dir }}
+        with:
+          path: ${{ steps.yarn-cache-dir.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install JS dependencies
+        run: if [ -f yarn.lock ]; then yarn install --frozen-lockfile; else pnpm install --frozen-lockfile; fi
+
+      - name: Prepare Chromium
+        if: matrix.build_type == 'system' || matrix.build_type == 'frontend'
+        run: |
+          if bundle info mini_capybara_driver >/dev/null 2>&1; then
+            bundle exec mini_capybara_driver install chromium --headless-shell
+          else
+            pnpm playwright -V && pnpm playwright install --with-deps --no-shell chromium
+          fi
+
+      - name: Set PARALLEL_TEST_PROCESSORS for system tests
+        if: matrix.build_type == 'system'
+        run: |
+          echo "PARALLEL_TEST_PROCESSORS=$(($(nproc) / 2))" >> $GITHUB_ENV
+
+      - name: Fetch app state cache
+        uses: actions/cache@v5.1.0
+        id: app-cache
+        with:
+          path: tmp/app-cache
+          key: >-
+            ${{ runner.os }}-
+            ${{ hashFiles('tmp/component/.github/workflows/discourse-theme.yml') }}-
+            ${{ hashFiles('db/**/*', 'plugins/**/db/**/*') }}-
+            ${{ env.RAILS_ENV }}-
+            ${{ env.USES_PARALLEL_DATABASES }}-
+            ${{ env.PARALLEL_TEST_PROCESSORS }}-
+
+      - name: Restore database from cache
+        if: steps.app-cache.outputs.cache-hit == 'true'
+        run: |
+          if test -f script/silence_successful_output; then
+            script/silence_successful_output psql -f tmp/app-cache/cache.sql postgres
+          else
+            psql -f tmp/app-cache/cache.sql postgres
+          fi
+
+      - name: Restore uploads from cache
+        if: steps.app-cache.outputs.cache-hit == 'true'
+        run: rm -rf public/uploads && cp -r tmp/app-cache/uploads public/uploads
+
+      - name: Create and migrate database
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: |
+          bin/rake db:create
+          if test -f script/silence_successful_output; then
+            script/silence_successful_output bin/rake db:migrate
+          else
+            bin/rake db:migrate
+          fi
+
+      - name: Create and migrate parallel databases
+        if: env.USES_PARALLEL_DATABASES == 'true' && steps.app-cache.outputs.cache-hit != 'true'
+        run: |
+          bin/rake parallel:create
+          script/silence_successful_output bin/rake parallel:migrate
+
+      - name: Dump database for cache
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: mkdir -p tmp/app-cache && pg_dumpall > tmp/app-cache/cache.sql
+
+      - name: Dump uploads for cache
+        if: steps.app-cache.outputs.cache-hit != 'true'
+        run: rm -rf tmp/app-cache/uploads && cp -r public/uploads tmp/app-cache/uploads
+
+      - name: Validate discourse-compatibility
+        if: matrix.build_type == 'backend' && needs.check_for_tests.outputs.has_compatibility_file && !'latest'
+        run: bin/rake "compatibility:validate[tmp/component/.discourse-compatibility]"
+
+      - name: Ember Build
+        if: matrix.build_type == 'system' || matrix.build_type == 'frontend'
+        env:
+          EMBER_ENV: development
+        run: |
+          if [ -f script/assemble_ember_build.rb ]; then
+            script/assemble_ember_build.rb
+          else
+            bin/ember-cli --build
+          fi
+
+      - name: Theme RSpec Tests
+        if: matrix.build_type == 'backend' && needs.check_for_tests.outputs.has_non_system_specs
+        env:
+          LOAD_PLUGINS: 1
+        run: |
+          bin/turbo_rspec --verbose --format documentation --exclude-pattern="*spec/system*" tmp/component/spec
+        timeout-minutes: 10
+
+      - name: Theme System Tests
+        if: matrix.build_type == 'system'
+        env:
+          CAPYBARA_DEFAULT_MAX_WAIT_TIME: 10
+          LOAD_PLUGINS: 1
+        run: bin/turbo_rspec --verbose --format documentation tmp/component/spec/system
+        timeout-minutes: 10
+
+      - name: Upload failed system test artifacts
+        uses: actions/upload-artifact@v6.0.0
+        if: matrix.build_type == 'system' && failure()
+        with:
+          name: failed-system-test-artifacts
+          path: |
+            tmp/capybara/*.png
+            tmp/capybara/*.zip
+            tmp/capybara/*.webm
+
+      - name: Create theme archive
+        if: matrix.build_type == 'frontend'
+        run: |
+          cd tmp/component
+          git archive --format=tar.gz HEAD > ../../theme.tar.gz
+
+      - name: Component QUnit
+        if: matrix.build_type == 'frontend'
+        env:
+          # Cloning components via git in the test env will fail because FinalDestination will return a fake IP
+          # If we need this functionality in future, we'll need some refactoring in core.
+          UPDATE_COMPONENTS: 0
+          QUNIT_REUSE_BUILD: 1
+        run: |
+          THEME_NAME=$(ruby -e 'require "json"; puts JSON.parse(File.read("tmp/component/about.json"))["name"]')
+          THEME_ARCHIVE=theme.tar.gz bundle exec rake themes:install:archive
+          UNICORN_TIMEOUT=120 bundle exec rake "themes:qunit[name,$THEME_NAME]"
+        timeout-minutes: 10
